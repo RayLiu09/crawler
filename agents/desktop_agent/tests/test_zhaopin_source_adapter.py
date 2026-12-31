@@ -1,4 +1,5 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from desktop_agent.source_adapters.zhaopin import (
     ZhaopinVerificationRequired,
     ZhaopinVerificationTimeout,
 )
+from desktop_agent.source_adapters.zhaopin.adapter import ZhaopinPageLoadError
 from desktop_agent.source_adapters.zhaopin.city_codes import load_city_codes
 
 COLLECTED_AT = datetime(2026, 9, 18, 11, 0, tzinfo=UTC)
@@ -35,6 +37,7 @@ class FakeElement:
         title: str = "",
         page_source: str = "",
         on_click: Callable[[], None] | None = None,
+        displayed: bool = True,
     ) -> None:
         self._text = text
         self._attributes = attributes or {}
@@ -43,6 +46,7 @@ class FakeElement:
         self._title = title
         self._page_source = page_source
         self._on_click = on_click
+        self._displayed = displayed
 
     @property
     def text(self) -> str:
@@ -63,6 +67,9 @@ class FakeElement:
     def click(self) -> None:
         if self._on_click is not None:
             self._on_click()
+
+    def is_displayed(self) -> bool:
+        return self._displayed
 
     @property
     def title(self) -> str:
@@ -99,13 +106,19 @@ class NoneTextFakeElement(FakeElement):
 
 
 class FakeDriver(FakeElement):
-    def __init__(self, pages: dict[str, FakeElement]) -> None:
+    def __init__(
+        self, pages: dict[str, FakeElement], *, scroll_pages: Sequence[FakeElement] = ()
+    ) -> None:
         super().__init__()
         self._pages = pages
         self._current_page = FakeElement()
         self._current_url = "about:blank"
         self.visited_urls: list[str] = []
         self.quit_called = False
+        self.scroll_pages = list(scroll_pages)
+        self.scroll_calls = 0
+        self.scroll_anchors: list[FakeElement | None] = []
+        self.temporary_tabs = 0
 
     @property
     def current_url(self) -> str:
@@ -133,6 +146,21 @@ class FakeDriver(FakeElement):
         assert isinstance(args[0], FakeElement)
         args[0].click()
         return None
+
+    def scroll_to_bottom(self, element: FakeElement | None = None) -> None:
+        self.scroll_calls += 1
+        self.scroll_anchors.append(element)
+        if self.scroll_pages:
+            self.replace_current_page(self.scroll_pages.pop(0))
+
+    @contextmanager
+    def temporary_tab(self) -> Iterator[None]:
+        original = self._current_page, self._current_url
+        self.temporary_tabs += 1
+        try:
+            yield
+        finally:
+            self._current_page, self._current_url = original
 
     def find_element(self, by: str, value: str) -> FakeElement:
         return self._current_page.find_element(by, value)
@@ -249,11 +277,12 @@ def adapter_with_driver(
     human_intervention_reporter=None,
     monotonic=None,
     sleeper=None,
+    list_timeout_seconds: float = 0,
 ) -> ZhaopinSourceAdapter:
     return ZhaopinSourceAdapter(
         ZhaopinBrowserConfig(
             profile_directory=tmp_path / "profile",
-            list_timeout_seconds=0,
+            list_timeout_seconds=list_timeout_seconds,
             detail_timeout_seconds=detail_timeout_seconds,
             page_delay_seconds=0,
             human_intervention_timeout_seconds=human_intervention_timeout_seconds,
@@ -267,6 +296,301 @@ def adapter_with_driver(
         human_intervention_reporter=human_intervention_reporter,
         **({"monotonic": monotonic} if monotonic is not None else {}),
     )
+
+
+def scroll_result_page(
+    *job_ids: str, exhausted: bool = False, marker_visible: bool = True,
+) -> FakeElement:
+    page = FakeElement(child_lists={
+        ZhaopinSourceAdapter.JOB_LIST_PANEL_XPATH: [FakeElement()],
+    })
+
+    def show_detail(job_id: str) -> None:
+        page._child_lists[ZhaopinSourceAdapter.JOB_DETAIL_PANEL_XPATH] = [FakeElement(
+            children={
+                ".//span[contains(@class, 'job-detail-summary__title-text')]": FakeElement(job_id),
+                ZhaopinSourceAdapter.DETAIL_LINK_XPATH: FakeElement(
+                    attributes={"href": f"https://www.zhaopin.com/jobdetail/{job_id}"}
+                ),
+                ".//div[contains(@class, 'job-description__content')]": FakeElement(
+                    f"{job_id} 的岗位描述"
+                ),
+            },
+        )]
+
+    page._child_lists[ZhaopinSourceAdapter.JOB_CARD_XPATH] = [
+        FakeElement(
+            attributes={"data-position-id": job_id},
+            children={ZhaopinSourceAdapter.JOB_CARD_TITLE_XPATH: FakeElement(job_id)},
+            on_click=lambda job_id=job_id: show_detail(job_id),
+        )
+        for job_id in job_ids
+    ]
+    if exhausted:
+        page._child_lists[ZhaopinSourceAdapter.END_OF_RESULTS_XPATH] = [
+            FakeElement("没有更多数据了", displayed=marker_visible),
+        ]
+    return page
+
+
+SEARCH_URL = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python"
+
+
+def test_scroll_collection_keeps_search_open_and_emits_only_new_cards(tmp_path: Path) -> None:
+    first = scroll_result_page("FIRST")
+    second = scroll_result_page("FIRST", "SECOND")
+    third = scroll_result_page("FIRST", "SECOND", "LAST", exhausted=True)
+    driver = FakeDriver({SEARCH_URL: first}, scroll_pages=[second, third])
+    control = RecordingControl()
+    launches = []
+    adapter = adapter_with_driver(tmp_path, driver)
+
+    def factory(config):
+        launches.append(config)
+        return driver
+
+    adapter._driver_factory = factory
+    records = list(adapter.collect("Python", "上海", 13, control))
+
+    assert [(r.page, r.source_job_id) for r in records] == [
+        (1, "FIRST"), (2, "SECOND"), (3, "LAST"),
+    ]
+    assert [r.fields.description for r in records] == [
+        "FIRST 的岗位描述", "SECOND 的岗位描述", "LAST 的岗位描述",
+    ]
+    assert control.checkpoints == [(1, 1), (2, 2), (3, 3)]
+    assert driver.visited_urls == [SEARCH_URL]
+    assert driver.scroll_calls == 2
+    assert driver.scroll_anchors == [
+        first._child_lists[ZhaopinSourceAdapter.JOB_CARD_XPATH][-1],
+        second._child_lists[ZhaopinSourceAdapter.JOB_CARD_XPATH][-1],
+    ]
+    assert driver.temporary_tabs == 0
+    assert len(launches) == 1
+    assert driver.quit_called
+
+
+@pytest.mark.parametrize("message", ["没有更多数据了", "没有更多数据了～", "没有更多职位了"])
+def test_terminal_marker_with_existing_cards_stops_without_another_scroll(
+    tmp_path: Path, message: str,
+) -> None:
+    page = scroll_result_page("ONLY", exhausted=True)
+    page._child_lists[ZhaopinSourceAdapter.END_OF_RESULTS_XPATH] = [FakeElement(message)]
+    driver = FakeDriver({SEARCH_URL: page})
+    control = RecordingControl()
+
+    records = list(adapter_with_driver(tmp_path, driver).collect("Python", "上海", 13, control))
+
+    assert [r.source_job_id for r in records] == ["ONLY"]
+    assert control.checkpoints == [(1, 1)]
+    assert driver.visited_urls == [SEARCH_URL]
+    assert driver.scroll_calls == 0
+
+
+def test_terminal_marker_after_scroll_does_not_repeat_existing_cards(tmp_path: Path) -> None:
+    driver = FakeDriver(
+        {SEARCH_URL: scroll_result_page("ONLY")},
+        scroll_pages=[scroll_result_page("ONLY", exhausted=True)],
+    )
+    control = RecordingControl()
+
+    records = list(adapter_with_driver(tmp_path, driver).collect("Python", "上海", 13, control))
+
+    assert len(records) == 1
+    assert control.checkpoints == [(1, 1)]
+    assert driver.scroll_calls == 1
+    assert driver.visited_urls == [SEARCH_URL]
+
+
+def test_hidden_terminal_marker_does_not_end_collection(tmp_path: Path) -> None:
+    driver = FakeDriver(
+        {SEARCH_URL: scroll_result_page("FIRST", exhausted=True, marker_visible=False)},
+        scroll_pages=[scroll_result_page("FIRST", "LAST", exhausted=True)],
+    )
+
+    records = list(adapter_with_driver(tmp_path, driver).collect(
+        "Python", "上海", 13, RecordingControl()
+    ))
+
+    assert [r.source_job_id for r in records] == ["FIRST", "LAST"]
+    assert driver.scroll_calls == 1
+
+
+def test_scroll_collection_honors_requested_batch_limit(tmp_path: Path) -> None:
+    driver = FakeDriver(
+        {SEARCH_URL: scroll_result_page("FIRST")},
+        scroll_pages=[scroll_result_page("FIRST", "SECOND"), scroll_result_page("THIRD")],
+    )
+    control = RecordingControl()
+
+    records = list(adapter_with_driver(tmp_path, driver).collect("Python", "上海", 2, control))
+
+    assert [r.source_job_id for r in records] == ["FIRST", "SECOND"]
+    assert control.checkpoints == [(1, 1), (2, 2)]
+    assert driver.scroll_calls == 1
+    assert len(driver.scroll_pages) == 1
+
+
+def test_delayed_scroll_results_wait_for_new_cards(tmp_path: Path) -> None:
+    driver = FakeDriver({SEARCH_URL: scroll_result_page("FIRST")})
+    now = [0.0]
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+        if driver.scroll_calls and now[0] >= 0.6:
+            driver.replace_current_page(scroll_result_page("FIRST", "LAST", exhausted=True))
+
+    adapter = adapter_with_driver(
+        tmp_path, driver, list_timeout_seconds=2,
+        monotonic=lambda: now[0], sleeper=advance,
+    )
+    control = RecordingControl()
+
+    records = list(adapter.collect("Python", "上海", 13, control))
+
+    assert [(r.page, r.source_job_id) for r in records] == [(1, "FIRST"), (2, "LAST")]
+    assert now[0] >= 0.6
+    assert control.checkpoints == [(1, 1), (2, 2)]
+    assert driver.visited_urls == [SEARCH_URL]
+
+
+def test_end_marker_before_final_cards_does_not_drop_last_batch(tmp_path: Path) -> None:
+    driver = FakeDriver(
+        {SEARCH_URL: scroll_result_page("FIRST")},
+        scroll_pages=[scroll_result_page("FIRST", exhausted=True)],
+    )
+
+    def finish_render(_seconds: float) -> None:
+        if driver.scroll_calls:
+            driver.replace_current_page(scroll_result_page("FIRST", "LAST", exhausted=True))
+
+    records = list(adapter_with_driver(tmp_path, driver, sleeper=finish_render).collect(
+        "Python", "上海", 13, RecordingControl()
+    ))
+
+    assert [(r.page, r.source_job_id) for r in records] == [(1, "FIRST"), (2, "LAST")]
+    assert driver.scroll_calls == 1
+
+
+def test_scroll_retries_a_detached_anchor_without_reloading_search(tmp_path: Path) -> None:
+    class DetachedAnchorDriver(FakeDriver):
+        attempts = 0
+
+        def scroll_to_bottom(self, element: FakeElement | None = None) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise BrowserError("anchor detached")
+            super().scroll_to_bottom(element)
+
+    driver = DetachedAnchorDriver(
+        {SEARCH_URL: scroll_result_page("FIRST")},
+        scroll_pages=[scroll_result_page("FIRST", "LAST", exhausted=True)],
+    )
+    now = [0.0]
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    records = list(adapter_with_driver(
+        tmp_path, driver, list_timeout_seconds=2,
+        monotonic=lambda: now[0], sleeper=advance,
+    ).collect("Python", "上海", 13, RecordingControl()))
+
+    assert [r.source_job_id for r in records] == ["FIRST", "LAST"]
+    assert driver.attempts == 2
+    assert driver.visited_urls == [SEARCH_URL]
+
+
+def test_scroll_without_growth_or_end_marker_fails_without_fake_checkpoint(tmp_path: Path) -> None:
+    driver = FakeDriver({SEARCH_URL: scroll_result_page("FIRST")})
+    control = RecordingControl()
+    now = [0.0]
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    adapter = adapter_with_driver(
+        tmp_path, driver, list_timeout_seconds=2,
+        monotonic=lambda: now[0], sleeper=advance,
+    )
+    iterator = iter(adapter.collect("Python", "上海", 13, control))
+    assert next(iterator).source_job_id == "FIRST"
+
+    with pytest.raises(ZhaopinPageLoadError, match="did not grow"):
+        next(iterator)
+
+    assert control.checkpoints == [(1, 1)]
+    assert now[0] <= 2.2
+    assert driver.visited_urls == [SEARCH_URL]
+    assert driver.quit_called
+
+
+def test_cancel_during_scroll_wait_closes_browser_without_advancing_checkpoint(
+    tmp_path: Path,
+) -> None:
+    driver = FakeDriver({SEARCH_URL: scroll_result_page("FIRST")})
+    control = RecordingControl()
+
+    def cancel(_seconds: float) -> None:
+        control._stop_on_check = control.control_checks + 1
+
+    adapter = adapter_with_driver(tmp_path, driver, list_timeout_seconds=5, sleeper=cancel)
+    iterator = iter(adapter.collect("Python", "上海", 13, control))
+    assert next(iterator).source_job_id == "FIRST"
+
+    with pytest.raises(CollectionStopped):
+        next(iterator)
+
+    assert control.checkpoints == [(1, 1)]
+    assert driver.scroll_calls == 1
+    assert driver.quit_called
+
+
+def test_resume_replays_multiple_scroll_batches_without_reemitting_completed_jobs(
+    tmp_path: Path,
+) -> None:
+    driver = FakeDriver(
+        {SEARCH_URL: scroll_result_page("FIRST")},
+        scroll_pages=[
+            scroll_result_page("FIRST", "SECOND"),
+            scroll_result_page("FIRST", "SECOND", "LAST", exhausted=True),
+        ],
+    )
+    control = RecordingControl()
+
+    records = list(adapter_with_driver(tmp_path, driver).collect(
+        "Python", "上海", 13, control, start_page=3, initial_processed_count=28,
+    ))
+
+    assert [(r.page, r.source_job_id) for r in records] == [(3, "LAST")]
+    assert control.checkpoints == [(3, 29)]
+    assert driver.scroll_calls == 2
+    assert driver.visited_urls == [SEARCH_URL]
+
+
+def test_resume_past_source_end_returns_without_repeated_records(tmp_path: Path) -> None:
+    driver = FakeDriver({SEARCH_URL: scroll_result_page("FIRST", exhausted=True)})
+    control = RecordingControl()
+
+    records = list(adapter_with_driver(tmp_path, driver).collect(
+        "Python", "上海", 13, control, start_page=3, initial_processed_count=28,
+    ))
+
+    assert records == []
+    assert control.checkpoints == []
+    assert driver.scroll_calls == 0
+
+
+def test_initial_navigation_timeout_cannot_reuse_a_previous_search(tmp_path: Path) -> None:
+    driver = _DetailTimeoutDriver({}, failing_url=SEARCH_URL)
+    driver.replace_current_page(scroll_result_page("OLD"), url=SEARCH_URL + "&kw=old")
+    control = RecordingControl()
+
+    with pytest.raises(ZhaopinPageLoadError, match="navigation failed"):
+        list(adapter_with_driver(tmp_path, driver).collect("Python", "上海", 13, control))
+
+    assert control.checkpoints == []
+    assert driver.quit_called
 
 
 def test_adapter_satisfies_shared_source_protocol(tmp_path: Path) -> None:
@@ -408,18 +732,15 @@ def test_collect_maps_listing_and_detail_to_parsed_record(tmp_path: Path) -> Non
     listing_url = "http://jobs.zhaopin.com/jobdetail/CC123.htm?ref=list#position"
     normalized_url = "https://jobs.zhaopin.com/jobdetail/CC123.htm?ref=list"
     first_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python"
-    second_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python&page=2"
     driver = FakeDriver(
         {
             first_page_url: FakeElement(
                 child_lists={
-                    ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(listing_url)]
+                    ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(listing_url)],
+                    ZhaopinSourceAdapter.END_OF_RESULTS_XPATH: [FakeElement("没有更多数据了")],
                 }
             ),
             normalized_url: detail_page(),
-            second_page_url: FakeElement(
-                child_lists={ZhaopinSourceAdapter.EMPTY_XPATH: [FakeElement()]}
-            ),
         }
     )
     control = RecordingControl()
@@ -458,20 +779,30 @@ def test_collect_maps_listing_and_detail_to_parsed_record(tmp_path: Path) -> Non
         "company_financing_text": "已上市",
         "job_tags_text": "五险一金, 周末双休",
     }
-    assert control.control_checks == 3
-    assert control.checkpoints == [(1, 1), (2, 1)]
-    assert driver.visited_urls == [first_page_url, normalized_url, second_page_url]
+    assert control.checkpoints == [(1, 1)]
+    assert driver.visited_urls == [first_page_url, normalized_url]
+    assert driver.scroll_calls == 0
+    assert driver.temporary_tabs == 1
     assert driver.quit_called is True
 
 
 def test_collect_resumes_from_next_page_with_cumulative_count(tmp_path: Path) -> None:
-    second_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python&page=2"
+    search_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python"
+    completed_url = "https://jobs.zhaopin.com/jobdetail/COMPLETED"
+    next_url = "https://jobs.zhaopin.com/jobdetail/NEXT"
     driver = FakeDriver(
         {
-            second_page_url: FakeElement(
-                child_lists={ZhaopinSourceAdapter.EMPTY_XPATH: [FakeElement()]}
-            )
-        }
+            search_url: FakeElement(child_lists={
+                ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(completed_url)]
+            }),
+            next_url: detail_page(),
+        },
+        scroll_pages=[FakeElement(child_lists={
+            ZhaopinSourceAdapter.LIST_ITEM_XPATH: [
+                listing_item(completed_url), listing_item(next_url),
+            ],
+            ZhaopinSourceAdapter.END_OF_RESULTS_XPATH: [FakeElement("没有更多数据了")],
+        })],
     )
     control = RecordingControl()
 
@@ -483,18 +814,17 @@ def test_collect_resumes_from_next_page_with_cumulative_count(tmp_path: Path) ->
         )
     )
 
-    assert records == []
-    assert driver.visited_urls == [second_page_url]
-    assert control.checkpoints == [(2, 28)]
+    assert [r.source_job_id for r in records] == ["NEXT"]
+    assert [r.page for r in records] == [2]
+    assert driver.visited_urls == [search_url, next_url]
+    assert driver.scroll_calls == 1
+    assert control.checkpoints == [(2, 29)]
 
 
-def test_collect_continues_after_page_contains_only_an_earlier_listing(
+def test_collect_scrolls_past_repeated_cards_without_emitting_them_again(
     tmp_path: Path,
 ) -> None:
     first_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python"
-    second_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python&page=2"
-    third_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python&page=3"
-    fourth_page_url = "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python&page=4"
     repeated_url = "https://jobs.zhaopin.com/jobdetail/REPEATED"
     later_url = "https://jobs.zhaopin.com/jobdetail/LATER"
     driver = FakeDriver(
@@ -502,34 +832,42 @@ def test_collect_continues_after_page_contains_only_an_earlier_listing(
             first_page_url: FakeElement(
                 child_lists={ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(repeated_url)]}
             ),
-            second_page_url: FakeElement(
-                child_lists={ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(repeated_url)]}
-            ),
-            third_page_url: FakeElement(
-                child_lists={ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(later_url)]}
-            ),
-            fourth_page_url: FakeElement(
-                child_lists={ZhaopinSourceAdapter.EMPTY_XPATH: [FakeElement()]}
-            ),
             ZhaopinSourceAdapter.normalize_job_url(repeated_url): detail_page(),
             ZhaopinSourceAdapter.normalize_job_url(later_url): detail_page(),
-        }
+        },
+        scroll_pages=[
+            FakeElement(child_lists={
+                ZhaopinSourceAdapter.LIST_ITEM_XPATH: [listing_item(repeated_url)],
+            }),
+            FakeElement(child_lists={
+                ZhaopinSourceAdapter.LIST_ITEM_XPATH: [
+                    listing_item(repeated_url), listing_item(later_url),
+                ],
+                ZhaopinSourceAdapter.END_OF_RESULTS_XPATH: [FakeElement("没有更多数据了")],
+            }),
+        ],
     )
     control = RecordingControl()
 
-    records = list(adapter_with_driver(tmp_path, driver).collect("Python", "上海", 4, control))
+    now = [0.0]
 
-    assert [record.source_job_id for record in records] == ["REPEATED", "REPEATED", "LATER"]
-    assert [record.page for record in records] == [1, 2, 3]
-    assert control.checkpoints == [(1, 1), (2, 2), (3, 3), (4, 3)]
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    adapter = adapter_with_driver(
+        tmp_path, driver, list_timeout_seconds=3,
+        monotonic=lambda: now[0], sleeper=advance,
+    )
+    records = list(adapter.collect("Python", "上海", 4, control))
+
+    assert [record.source_job_id for record in records] == ["REPEATED", "LATER"]
+    assert [record.page for record in records] == [1, 2]
+    assert control.checkpoints == [(1, 1), (2, 2)]
+    assert driver.scroll_calls == 2
     assert driver.visited_urls == [
         first_page_url,
         ZhaopinSourceAdapter.normalize_job_url(repeated_url),
-        second_page_url,
-        ZhaopinSourceAdapter.normalize_job_url(repeated_url),
-        third_page_url,
         ZhaopinSourceAdapter.normalize_job_url(later_url),
-        fourth_page_url,
     ]
 
 
@@ -1130,7 +1468,7 @@ def test_search_url_uses_only_injected_verified_city_codes(tmp_path: Path) -> No
 
     assert (
         adapter.build_search_url("Python 开发", " 上海 ", 3)
-        == "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python+%E5%BC%80%E5%8F%91&page=3"
+        == "https://www.zhaopin.com/jobs?jl=538&pageMode=search&kw=Python+%E5%BC%80%E5%8F%91"
     )
     assert (
         adapter.build_search_url("Java", "西安市", 1)

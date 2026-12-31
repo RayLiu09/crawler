@@ -8,8 +8,8 @@ independent of Selenium types.
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
 from selenium import webdriver
@@ -17,8 +17,9 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 
-from .base import BrowserDriver, BrowserLaunchOptions, By
+from .base import BrowserDriver, BrowserElement, BrowserLaunchOptions, By
 from .errors import BrowserDriverUnavailableError, BrowserError, BrowserTimeoutError
+from .scroll import SCROLL_TO_BOTTOM_FUNCTION
 
 # Implicit waits apply to every find_element/find_elements miss, and the Zhaopin
 # adapter probes several optional XPaths per field. A 200ms wait per miss adds up
@@ -103,6 +104,12 @@ class SeleniumElement:
         except WebDriverException as error:
             raise BrowserError("element click failed") from error
 
+    def is_displayed(self) -> bool:
+        try:
+            return self._element.is_displayed()
+        except WebDriverException as error:
+            raise BrowserError("element visibility is unavailable") from error
+
 
 class SeleniumDriver:
     """Adapter over a Selenium WebDriver translating engine errors."""
@@ -164,6 +171,30 @@ class SeleniumDriver:
 
     def click(self) -> None:
         raise BrowserError("clicking the driver root is not supported")
+
+    def is_displayed(self) -> bool:
+        return True
+
+    def scroll_to_bottom(self, element: BrowserElement | None = None) -> None:
+        self.execute_script(f"return ({SCROLL_TO_BOTTOM_FUNCTION})(arguments[0]);", element)
+
+    @contextmanager
+    def temporary_tab(self) -> Iterator[None]:
+        try:
+            original = self._driver.current_window_handle
+            self._driver.switch_to.new_window("tab")
+        except WebDriverException as error:
+            raise BrowserError("detail tab could not be opened") from error
+        try:
+            yield
+        finally:
+            try:
+                try:
+                    self._driver.close()
+                finally:
+                    self._driver.switch_to.window(original)
+            except WebDriverException as error:
+                raise BrowserError("search tab could not be restored") from error
 
     def get(self, url: str) -> None:
         try:

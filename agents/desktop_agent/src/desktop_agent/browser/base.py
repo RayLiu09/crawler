@@ -8,6 +8,7 @@ interchangeably.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Protocol
 
@@ -41,6 +42,8 @@ class BrowserElement(Protocol):
 
     def click(self) -> None: ...
 
+    def is_displayed(self) -> bool: ...
+
 
 class BrowserDriver(BrowserElement, Protocol):
     @property
@@ -55,6 +58,10 @@ class BrowserDriver(BrowserElement, Protocol):
     def get(self, url: str) -> None: ...
 
     def execute_script(self, script: str, *args: object) -> object: ...
+
+    def scroll_to_bottom(self, element: BrowserElement | None = None) -> None: ...
+
+    def temporary_tab(self) -> AbstractContextManager[None]: ...
 
     def implicitly_wait(self, time_to_wait: float) -> None: ...
 

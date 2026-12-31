@@ -12,9 +12,9 @@ import os
 import queue
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Protocol, TypeVar, cast
@@ -34,8 +34,9 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
-from .base import BrowserDriver, BrowserLaunchOptions, By
+from .base import BrowserDriver, BrowserElement, BrowserLaunchOptions, By
 from .errors import BrowserDriverUnavailableError, BrowserError, BrowserTimeoutError
+from .scroll import SCROLL_TO_BOTTOM_FUNCTION
 
 _T = TypeVar("_T")
 
@@ -222,6 +223,12 @@ class PlaywrightElement:
         except PlaywrightError as error:
             raise BrowserError("element click failed") from error
 
+    def is_displayed(self) -> bool:
+        try:
+            return self._worker.submit(self._handle.is_visible)
+        except PlaywrightError as error:
+            raise BrowserError("element visibility is unavailable") from error
+
 
 class PlaywrightDriver:
     """Adapter over a Playwright page translating engine errors."""
@@ -239,6 +246,7 @@ class PlaywrightDriver:
         self._page = page
         self._profile_directory = profile_directory
         self._closed = False
+        self._navigation_timeout_ms = 30_000.0
 
     @property
     def profile_directory(self) -> Path:
@@ -299,6 +307,36 @@ class PlaywrightDriver:
     def click(self) -> None:
         raise BrowserError("clicking the driver root is not supported")
 
+    def is_displayed(self) -> bool:
+        return True
+
+    def scroll_to_bottom(self, element: BrowserElement | None = None) -> None:
+        if element is not None and not isinstance(element, PlaywrightElement):
+            raise BrowserError("scroll anchor belongs to another browser engine")
+        handle = element._handle if element is not None else None
+        try:
+            self._worker.submit(lambda: self._page.evaluate(SCROLL_TO_BOTTOM_FUNCTION, handle))
+        except PlaywrightError as error:
+            raise BrowserError("list scrolling failed") from error
+
+    @contextmanager
+    def temporary_tab(self) -> Iterator[None]:
+        original = self._page
+        try:
+            temporary = self._worker.submit(self._context.new_page)
+        except PlaywrightError as error:
+            raise BrowserError("detail tab could not be opened") from error
+        self._page = temporary
+        try:
+            self.set_page_load_timeout(self._navigation_timeout_ms / 1000)
+            yield
+        finally:
+            self._page = original
+            try:
+                self._worker.submit(temporary.close)
+            except PlaywrightError as error:
+                raise BrowserError("detail tab could not be closed") from error
+
     def get(self, url: str) -> None:
         try:
             self._worker.submit(lambda: self._page.goto(url, wait_until="domcontentloaded"))
@@ -330,6 +368,7 @@ class PlaywrightDriver:
             self._worker.submit(
                 lambda: self._page.set_default_navigation_timeout(time_to_wait * 1000)
             )
+            self._navigation_timeout_ms = time_to_wait * 1000
         except PlaywrightError as error:
             raise BrowserError("page load timeout configuration failed") from error
 

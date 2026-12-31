@@ -155,16 +155,16 @@ class ZhaopinListing:
 
 @dataclass(frozen=True, slots=True)
 class ZhaopinListingPage:
-    """Parsed listings and the number of source cards returned for a page.
+    """A logical batch from the cumulative, scroll-loaded source list.
 
-    ``listings`` is allowed to be empty even when the source returned cards:
-    parsing can fail for a changed card layout.  Pagination must use
-    ``source_listing_count`` to decide whether the source reached its end;
-    deduplicating parsed listings must never make the current page look empty.
+    Raw card identities track loading progress independently of parsing, while
+    ``exhausted`` reflects the source's explicit, visible end-of-results marker.
     """
 
     listings: list[ZhaopinListing]
     source_listing_count: int
+    source_keys: frozenset[str] = frozenset()
+    exhausted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +203,7 @@ class ZhaopinSourceAdapter:
     # search is not mistaken for "no results".
     EMPTY_RESULT_CONFIRM_ATTEMPTS = 3
     EMPTY_RESULT_CONFIRM_DELAY_SECONDS = 0.5
+    SCROLL_RETRY_INTERVAL_SECONDS = 1.0
 
     POSITION_ID_ATTRIBUTES = (
         "data-position-id",
@@ -289,6 +290,16 @@ class ZhaopinSourceAdapter:
         "or contains(normalize-space(.), '暂无职位') "
         "or contains(normalize-space(.), '没有找到相关职位')]"
     )
+    END_OF_RESULTS_XPATH = (
+        "//*[not(ancestor-or-self::*[contains("
+        "concat(' ', normalize-space(@class), ' '), ' job-detail-panel ')])]"
+        "[not(.//*[contains("
+        "concat(' ', normalize-space(@class), ' '), ' job-detail-panel ')])]"
+        "[starts-with(normalize-space(.), '没有更多数据') "
+        "or starts-with(normalize-space(.), '没有更多职位') "
+        "or starts-with(normalize-space(.), '没有更多了') "
+        "or normalize-space(.)='已加载全部职位']"
+    )
     TITLE_LINK_XPATH = (
         ".//div[contains(@class, 'jobinfo__name-row')]/a"
         " | .//div[contains(@class, 'jobinfo__top')]/a"
@@ -374,38 +385,52 @@ class ZhaopinSourceAdapter:
             self._verification_cache = None
         driver = self._driver
         processed_count = initial_processed_count
+        seen_keys: set[str] = set()
+        search_url = self.build_search_url(keyword, region, 1)
         try:
-            for page in range(start_page, page_limit + 1):
+            # The URL's page parameter is not consumed by the current search
+            # UI. A page/checkpoint is one initial or scroll-loaded batch.
+            # Resume replays the scrolls without emitting completed batches.
+            for page in range(1, page_limit + 1):
                 control.raise_if_control_requested()
-                listing_page = self._load_listings(driver, keyword, region, page, control)
+                if page == 1:
+                    listing_page = self._load_listings(driver, search_url, control)
+                else:
+                    listing_page = self._scroll_listings(driver, search_url, seen_keys, control)
+                seen_keys.update(listing_page.source_keys)
                 listings = listing_page.listings
                 LOGGER.info(
                     "zhaopin listing page loaded page=%d region=%r source_listings=%d "
-                    "parsed_listings=%d",
+                    "parsed_listings=%d exhausted=%s replay=%s",
                     page,
                     region,
                     listing_page.source_listing_count,
                     len(listings),
+                    listing_page.exhausted,
+                    page < start_page,
                 )
                 if listing_page.source_listing_count == 0:
-                    if processed_count == 0:
+                    if processed_count == 0 and page == 1:
                         raise ZhaopinNoResults("search returned no job listings")
-                    control.checkpoint(page, processed_count)
                     break
 
-                for listing in listings:
-                    control.raise_if_control_requested()
-                    detail = self._load_detail(driver, listing, control)
-                    record = self._record(keyword, region, page, listing, detail)
-                    processed_count += 1
-                    yield record
+                if page >= start_page:
+                    for listing in listings:
+                        control.raise_if_control_requested()
+                        detail = self._load_detail(driver, listing, control)
+                        record = self._record(keyword, region, page, listing, detail)
+                        processed_count += 1
+                        yield record
 
-                control.checkpoint(page, processed_count)
-                LOGGER.info(
-                    "zhaopin page checkpoint page=%d processed_count=%d",
-                    page,
-                    processed_count,
-                )
+                    control.checkpoint(page, processed_count)
+                    LOGGER.info(
+                        "zhaopin page checkpoint page=%d processed_count=%d",
+                        page,
+                        processed_count,
+                    )
+                if listing_page.exhausted:
+                    LOGGER.info("zhaopin source exhausted page=%d", page)
+                    break
                 if page < page_limit and self._config.page_delay_seconds:
                     self._sleep(self._config.page_delay_seconds)
         finally:
@@ -425,6 +450,7 @@ class ZhaopinSourceAdapter:
         self._driver = None
 
     def build_search_url(self, keyword: str, region: str, page: int) -> str:
+        """Build the initial search URL; page is a logical batch, not a URL parameter."""
         normalized_region = region.strip()
         city_code = self._city_codes.get(normalized_region)
         if city_code is None and normalized_region.endswith(("市", "省")):
@@ -434,8 +460,6 @@ class ZhaopinSourceAdapter:
         params = [("pageMode", "search"), ("kw", keyword)]
         if city_code is not None:
             params.insert(0, ("jl", city_code))
-        if page > 1:
-            params.append(("page", str(page)))
         url = f"https://www.zhaopin.com/jobs?{urlencode(params)}"
         LOGGER.debug(
             "zhaopin search URL built keyword=%r region=%r page=%d url=%s",
@@ -489,35 +513,50 @@ class ZhaopinSourceAdapter:
     def _load_listings(
         self,
         driver: BrowserDriver,
-        keyword: str,
-        region: str,
-        page: int,
+        search_url: str,
         control: CollectionControl,
     ) -> ZhaopinListingPage:
-        search_url = self.build_search_url(keyword, region, page)
-        with suppress(BrowserTimeoutError):
+        try:
             driver.get(search_url)
+        except BrowserError as error:
+            raise ZhaopinPageLoadError("Zhaopin search navigation failed") from error
 
         self._ensure_page_ready(driver, control=control, return_url=search_url)
         self._wait_until(
-            lambda: bool(self._listing_elements(driver) or self._empty_markers(driver)),
+            lambda: bool(
+                self._listing_elements(driver)
+                or self._empty_markers(driver)
+                or self._end_of_results(driver)
+            ),
             timeout_seconds=self._config.list_timeout_seconds,
             failure_message="Zhaopin listing page did not expose a list or empty marker",
             page_state=(driver, search_url, control),
         )
-        elements = self._dedupe_listing_elements(self._listing_elements(driver))
-        if not elements:
+        if not self._listing_elements(driver) and not self._end_of_results(driver):
             # The wait above is satisfied by an empty marker, but a loading
             # skeleton (or a re-render) can report empty before cards appear.
             # Give the grid a brief chance to populate before reporting an
             # empty page.
             for _ in range(self.EMPTY_RESULT_CONFIRM_ATTEMPTS):
                 self._sleep(self.EMPTY_RESULT_CONFIRM_DELAY_SECONDS)
-                elements = self._dedupe_listing_elements(
-                    self._listing_elements(driver)
-                )
-                if elements:
+                control.raise_if_control_requested()
+                self._ensure_page_ready(driver, control=control, return_url=search_url)
+                if self._listing_elements(driver) or self._end_of_results(driver):
                     break
+        return self._read_listing_batch(driver, set())
+
+    def _read_listing_batch(
+        self, driver: BrowserDriver, seen_keys: set[str]
+    ) -> ZhaopinListingPage:
+        elements: list[BrowserElement] = []
+        keys: set[str] = set()
+        for element in self._dedupe_listing_elements(self._listing_elements(driver)):
+            key = self._listing_identity(element)
+            if key is not None:
+                keys.add(key)
+                if key in seen_keys:
+                    continue
+            elements.append(element)
         listings, stale = self._parse_listing_elements(elements)
         listings = self._dedupe_listings(listings)
         if stale:
@@ -534,7 +573,70 @@ class ZhaopinSourceAdapter:
                 for listing in retry_listings
                 if listing.source_url not in seen
             )
-        return ZhaopinListingPage(listings=listings, source_listing_count=len(elements))
+        listings = self._dedupe_listings(listings)
+        keys.update(listing.source_url for listing in listings)
+        listings = [listing for listing in listings if listing.source_url not in seen_keys]
+        return ZhaopinListingPage(
+            listings=listings,
+            source_listing_count=len(elements) if keys - seen_keys or not seen_keys else 0,
+            source_keys=frozenset(keys),
+            exhausted=self._end_of_results(driver),
+        )
+
+    def _scroll_listings(
+        self,
+        driver: BrowserDriver,
+        search_url: str,
+        seen_keys: set[str],
+        control: CollectionControl,
+    ) -> ZhaopinListingPage:
+        deadline = self._monotonic() + self._config.list_timeout_seconds
+        next_scroll = self._monotonic()
+        while True:
+            control.raise_if_control_requested()
+            self._ensure_page_ready(driver, control=control, return_url=search_url)
+            batch = self._read_listing_batch(driver, seen_keys)
+            if batch.source_keys - seen_keys or batch.exhausted:
+                # A final marker can paint just before the final cards, and
+                # Vue can replace its grid over several render passes.
+                self._sleep(self.STALE_ELEMENT_RETRY_DELAY_SECONDS)
+                control.raise_if_control_requested()
+                self._ensure_page_ready(driver, control=control, return_url=search_url)
+                confirmed = self._read_listing_batch(driver, seen_keys)
+                if confirmed.source_keys - seen_keys or confirmed.exhausted:
+                    return confirmed
+            now = self._monotonic()
+            if now >= next_scroll:
+                anchors = self._listing_elements(driver)
+                try:
+                    driver.scroll_to_bottom(anchors[-1] if anchors else None)
+                except BrowserError:
+                    # Vue can detach the anchor between lookup and scrolling;
+                    # retry against fresh handles within the same deadline.
+                    LOGGER.debug("zhaopin scroll anchor unavailable; retrying")
+                next_scroll = now + self.SCROLL_RETRY_INTERVAL_SECONDS
+                # Inspect an immediate result even with a zero test timeout.
+                batch = self._read_listing_batch(driver, seen_keys)
+                if batch.source_keys - seen_keys or batch.exhausted:
+                    continue
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise ZhaopinPageLoadError(
+                    "Zhaopin result list did not grow or expose an end marker after scrolling"
+                )
+            self._sleep(min(0.2, remaining))
+
+    def _end_of_results(self, driver: BrowserDriver) -> bool:
+        for element in driver.find_elements(By.XPATH, self.END_OF_RESULTS_XPATH):
+            try:
+                if element.is_displayed() and re.fullmatch(
+                    r"(?:没有更多数据了?|没有更多职位了?|没有更多了|已加载全部职位)[\s~～!！。.…]*",
+                    element.text.strip(),
+                ):
+                    return True
+            except BrowserError:
+                continue
+        return False
 
     def _parse_listing_elements(
         self, elements: Sequence[BrowserElement]
@@ -656,7 +758,10 @@ class ZhaopinSourceAdapter:
     ) -> ZhaopinDetail:
         if self._has_split_search_layout(driver):
             return self._load_split_panel_detail(driver, listing, control)
-        return self._load_legacy_detail(driver, listing.source_url, control)
+        # Keep the cumulative search DOM and its scroll position intact even
+        # when a legacy card needs a standalone detail page.
+        with driver.temporary_tab():
+            return self._load_legacy_detail(driver, listing.source_url, control)
 
     def _load_split_panel_detail(
         self,

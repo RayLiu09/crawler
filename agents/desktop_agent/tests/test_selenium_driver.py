@@ -2,7 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from desktop_agent.browser.errors import BrowserDriverUnavailableError
+from desktop_agent.browser.errors import BrowserDriverUnavailableError, BrowserError
+from desktop_agent.browser.scroll import SCROLL_TO_BOTTOM_FUNCTION
 from desktop_agent.browser.selenium import (
     SeleniumDriver,
     SeleniumElement,
@@ -89,3 +90,57 @@ def test_create_selenium_browser_cleans_up_partially_started_driver(
         create_selenium_browser(_launch_config())
 
     assert driver.quit_called is True
+
+
+class FakeTabDriver:
+    def __init__(self) -> None:
+        self.current_window_handle = "search"
+        self.switch_to = self
+        self.closed_tabs: list[str] = []
+        self.scripts: list[tuple[str, object]] = []
+
+    def new_window(self, kind: str) -> None:
+        assert kind == "tab"
+        self.current_window_handle = "detail"
+
+    def window(self, handle: str) -> None:
+        self.current_window_handle = handle
+
+    def close(self) -> None:
+        self.closed_tabs.append(self.current_window_handle)
+
+    def execute_script(self, script: str, element: object) -> None:
+        self.scripts.append((script, element))
+
+
+def test_scroll_unwraps_anchor_and_uses_shared_dom_behavior() -> None:
+    native = FakeTabDriver()
+    driver = SeleniumDriver(native)
+    anchor = NullTextElement()
+
+    driver.scroll_to_bottom(SeleniumElement(anchor))
+
+    assert native.scripts == [(f"return ({SCROLL_TO_BOTTOM_FUNCTION})(arguments[0]);", anchor)]
+
+
+def test_temporary_tab_restores_search_after_detail_failure() -> None:
+    native = FakeTabDriver()
+    driver = SeleniumDriver(native)
+
+    with pytest.raises(RuntimeError, match="detail failed"), driver.temporary_tab():
+        assert native.current_window_handle == "detail"
+        raise RuntimeError("detail failed")
+
+    assert native.current_window_handle == "search"
+    assert native.closed_tabs == ["detail"]
+
+
+def test_temporary_tab_restore_failure_is_a_browser_error() -> None:
+    class BrokenDriver(FakeTabDriver):
+        def window(self, handle: str) -> None:
+            raise WebDriverException("window unavailable")
+
+    driver = SeleniumDriver(BrokenDriver())
+
+    with pytest.raises(BrowserError, match="could not be restored"), driver.temporary_tab():
+        pass

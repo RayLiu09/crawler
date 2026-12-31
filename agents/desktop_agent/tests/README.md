@@ -28,6 +28,15 @@ state callbacks, and control cancellation during human waiting. It is not eviden
 that the current live Zhaopin pages, real manual verification workflow, Profile
 restart reuse, or two-machine acceptance have passed.
 
+The Zhaopin tests also cover cumulative scroll loading, one search navigation per
+query, visible terminal markers with cards still present, hidden terminal markers,
+delayed renders, repeated cards, bounded no-progress failures, and scroll replay
+on resume. The optional `test_playwright_browser_integration.py` suite exercises
+the shared scrolling script in a real nested DOM container and collects three
+asynchronous batches from a local HTML fixture through the production adapter.
+It does not contact Zhaopin. Enable it with `CRAWLER_RUN_BROWSER_TESTS=1` after
+installing Playwright Chromium.
+
 Both source adapters use the same control granularity: check before a page and
 before starting the next record. A control request observed after a detail
 navigation does not discard that already-started record; it stops at the next

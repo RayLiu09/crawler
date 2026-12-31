@@ -14,6 +14,7 @@ from desktop_agent.browser.playwright import (
     create_playwright_browser,
     playwright_process_id,
 )
+from desktop_agent.browser.scroll import SCROLL_TO_BOTTOM_FUNCTION
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -45,6 +46,7 @@ class FakeHandle:
         self.children_all = children_all or {}
         self.clicked = False
         self.evaluated: list[str] = []
+        self.visible = True
 
     def inner_text(self) -> str:
         return self.text
@@ -64,6 +66,9 @@ class FakeHandle:
     def evaluate(self, expression: str) -> None:
         self.evaluated.append(expression)
 
+    def is_visible(self) -> bool:
+        return self.visible
+
 
 class FakePage:
     def __init__(self, url: str = "https://www.zhaopin.com/") -> None:
@@ -76,6 +81,8 @@ class FakePage:
         self.goto_calls: list[tuple[str, str | None]] = []
         self.navigation_timeouts: list[float] = []
         self.goto_error: Exception | None = None
+        self.evaluated: list[tuple[str, object]] = []
+        self.closed = False
 
     def title(self) -> str:
         return self.title_text
@@ -100,6 +107,12 @@ class FakePage:
 
     def set_default_navigation_timeout(self, timeout: float) -> None:
         self.navigation_timeouts.append(timeout)
+
+    def evaluate(self, expression: str, arg: object = None) -> None:
+        self.evaluated.append((expression, arg))
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeContext:
@@ -210,6 +223,58 @@ def test_driver_unsupported_script_raises() -> None:
 
     with pytest.raises(BrowserError, match="unsupported script"):
         driver.execute_script("window.scrollTo(0, 100)")
+
+
+def test_scroll_targets_the_list_anchor_instead_of_detail_panel() -> None:
+    driver, page, _context, worker = make_driver()
+    handle = FakeHandle()
+
+    driver.scroll_to_bottom(PlaywrightElement(worker, handle))
+
+    assert page.evaluated == [(SCROLL_TO_BOTTOM_FUNCTION, handle)]
+
+
+def test_scroll_without_anchor_uses_document() -> None:
+    driver, page, _context, _worker = make_driver()
+
+    driver.scroll_to_bottom()
+
+    assert page.evaluated == [(SCROLL_TO_BOTTOM_FUNCTION, None)]
+
+
+def test_scroll_translates_engine_error() -> None:
+    class BrokenPage(FakePage):
+        def evaluate(self, expression: str, arg: object = None) -> None:
+            raise PlaywrightError("anchor detached")
+
+    driver, _page, _context, _worker = make_driver(page=BrokenPage())
+
+    with pytest.raises(BrowserError, match="scrolling failed"):
+        driver.scroll_to_bottom()
+
+
+def test_temporary_tab_restores_search_page_after_detail_failure() -> None:
+    driver, original, context, _worker = make_driver()
+    driver.set_page_load_timeout(12)
+
+    with pytest.raises(RuntimeError, match="detail failed"), driver.temporary_tab():
+        assert driver._page is not original
+        assert context.pages[-1].navigation_timeouts == [12000]
+        driver.get("https://www.zhaopin.com/jobdetail/123")
+        raise RuntimeError("detail failed")
+
+    assert driver._page is original
+    assert not original.closed
+    assert context.pages[-1].closed
+    assert original.goto_calls == []
+
+
+def test_element_visibility_reads_current_engine_state() -> None:
+    handle = FakeHandle()
+    element = PlaywrightElement(InlineWorker(), handle)
+    assert element.is_displayed()
+    handle.visible = False
+    assert not element.is_displayed()
 
 
 def test_driver_script_click_delegates_to_element_handle() -> None:
